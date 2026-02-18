@@ -12,7 +12,7 @@ int main(int argc, char *argv[]){
     }
 
     ep2p_stun_server stun;
-    printf("%s:%u <- binded port", argv[1], atoi(argv[2]));
+    printf("%s:%u <- binded port\n", argv[1], atoi(argv[2]));
     ep2p_stun_init(&stun, &evsys, eaddr_make4(eipv4(
         argv[1], 
         atoi(argv[2])

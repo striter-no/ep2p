@@ -1,120 +1,170 @@
 #include <esocks/abs_layer.h>
 #include <ebinds/udp_binds.h>
 #include <netinet/in.h>
+#include <sys/socket.h>
+#include "stun_proto.h"
 
 #ifndef EP2P_NAT_PUNCH
 
 typedef struct {
-    esock_ev_system *evsys;
-    esock_abs abs;
+    enet_fd fd;
+
     eaddr_t   other_ip;
     eaddr_t   stun_ip;
     eaddr_t   my_ip;
 } ep2p_np_client;
 
 int ep2p_np_cli_init(
-    ep2p_np_client *cli,
-    esock_ev_system *evsys
+    ep2p_np_client *cli
 ){
-    const esock_vtable UDP_OPT = {
-        .create    = udp_create,
-        .s_bind    = udp_bind,
-        .s_newcli  = udp_newcli,
-        .s_recv    = udp_srecv,
-        .s_send    = udp_ssend,
-        .c_connect = udp_connect,
-        .c_recv    = udp_crecv,
-        .c_send    = udp_csend
-    };
+    cli->fd.rfd = socket(AF_INET, SOCK_DGRAM, 0);
 
-    cli->evsys = evsys;
-    esock_abs_init(&cli->abs, evsys, ESOCK_CLIENT);
+    if (cli->fd.rfd < 0) return -1;
 
-    // just placeholder address
-    esock_abs_set_opts(&cli->abs, UDP_OPT, eaddr_make4(eipv4("127.0.0.1", 9000)));
+    int opt = 1;
+    setsockopt(cli->fd.rfd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+    setsockopt(cli->fd.rfd, SOL_SOCKET, SO_REUSEPORT, &opt, sizeof(opt));
+    fcntl(cli->fd.rfd, F_SETFL, O_NONBLOCK);
+    
+    srand(time(NULL));
+    unsigned port = rand()%9000 + 1030;
+    eaddr_netfd(
+        eaddr_make4(eipv4("0.0.0.0", port)
+    ), &cli->fd);
 
-    return 0;
+    printf("binding on port: %u\n", port);
+    return bind(cli->fd.rfd, (struct sockaddr*)&cli->fd.addr, cli->fd.addr_len);
 }
 
 void ep2p_np_cli_end(
     ep2p_np_client *cli
 ){
-    esock_abs_end(&cli->abs);
+    close(cli->fd.rfd);
 }
 
-static int wait_imfd(im_fd fd, int events, int timeout){
-    struct pollfd fds[1]={{
-        .fd = events == POLLIN ? fd.pollin_ev: fd.pollout_ev, .events = POLLIN
-    }};
+int wait_nfd(enet_fd fd, int timeout){
+    struct pollfd fds[1] = {{.fd = fd.rfd, .events = POLLIN}}; 
     return poll(fds, 1, timeout);
-}
-
-void ep2p_reconnect(
-    ep2p_np_client *cli,
-    eaddr_t ip
-){
-    eaddr_netfd(ip, &cli->abs.nfd);
-    esock_abs_connect(&cli->abs);
 }
 
 void ep2p_np_stun(
     ep2p_np_client *cli,
     eaddr_t stun_ip
-){
-    
+){    
     cli->stun_ip  = stun_ip;
 
-    // 1. Get my own IP, connect to stun
-    ep2p_reconnect(cli, stun_ip);
+    enet_fd stun_fd; eaddr_netfd(stun_ip, &stun_fd);
+    sendto(cli->fd.rfd, "", 1, 0, (struct sockaddr*)&stun_fd.addr, stun_fd.addr_len);
+
+    char addr_buf[INET_ADDRSTRLEN + 7] = {0};
+
+    wait_nfd(cli->fd, -1);
+    int r = recvfrom(cli->fd.rfd, addr_buf, INET_ADDRSTRLEN + 7, 0, (struct sockaddr*)&stun_fd.addr, &stun_fd.addr_len);
+    if (r < 0){
+        perror("recvfrom");
+        return;
+    }
     
-    esock_abs_run(&cli->abs);
-    esock_wait_events(cli->evsys, -1);
-
-    im_fd *rx_fd = cli->abs.dests[0].rx_fd;
-    im_fd *tx_fd = cli->abs.dests[0].tx_fd;
-
-    char addr_buf[INET_ADDRSTRLEN + 6] = {0};
-    mfd_write(tx_fd, "", 1);
-    wait_imfd(*rx_fd, POLLIN, -1);
-    int r = mfd_read(rx_fd, addr_buf, INET_ADDRSTRLEN);
-
     char ip[INET_ADDRSTRLEN]; unsigned port;
     sscanf(addr_buf, "%[^:]:%u", ip, &port);
 
-    printf("got my addr %s:%u\n", ip, port);
     cli->my_ip = eaddr_make4(
         eipv4(ip, port)
     );
+}
+
+int ep2p_np_stunpub(ep2p_np_client *cli, eaddr_t stun_addr) {
+    struct stun_header req;
+    req.type   = htons(STUN_BINDING_REQUEST);
+    req.length = htons(0);
+    req.magic  = htonl(STUN_MAGIC_COOKIE);
+    
+    for(int i=0; i<12; i++) req.id[i] = rand();
+
+    enet_fd stun_fd; 
+    eaddr_netfd(stun_addr, &stun_fd);
+    
+    sendto(cli->fd.rfd, &req, sizeof(req), 0, (struct sockaddr*)&stun_fd.addr, stun_fd.addr_len);
+
+    uint8_t buf[1024];
+    struct sockaddr_storage from;
+    socklen_t from_len = sizeof(from);
+    
+    wait_nfd(cli->fd, -1);
+    int r = recvfrom(cli->fd.rfd, buf, sizeof(buf), 0, (struct sockaddr*)&from, &from_len);
+    if (r < (int)sizeof(struct stun_header)) {
+        perror("recvfrom");
+        return -1;
+    }
+
+    struct stun_header *res = (struct stun_header *)buf;
+    
+    if (ntohs(res->type) != STUN_BINDING_RESPONSE || ntohl(res->magic) != STUN_MAGIC_COOKIE) {
+        perror("invalid STUN response\n");
+        return -1;
+    }
+
+    int msg_len = ntohs(res->length);
+    int pos = sizeof(struct stun_header);
+
+    while (pos < pos + msg_len && pos + 4 <= r) {
+        struct stun_attr *attr = (struct stun_attr *)&buf[pos];
+        uint16_t type = ntohs(attr->type);
+        uint16_t len  = ntohs(attr->length);
+
+        if (type == ATTR_XOR_MAPPED_ADDR) {
+            uint16_t x_port = *(uint16_t *)&buf[pos + 6];
+            uint32_t x_ip   = *(uint32_t *)&buf[pos + 8];
+
+            uint16_t port = ntohs(x_port) ^ (STUN_MAGIC_COOKIE >> 16);
+            uint32_t ip   = ntohl(x_ip) ^ STUN_MAGIC_COOKIE;
+
+            struct in_addr in;
+            in.s_addr = htonl(ip);
+            char *ip_str = inet_ntoa(in);
+
+            cli->my_ip = eaddr_make4(eipv4(ip_str, port));
+            return 0;
+        }
+
+        pos += 4 + ((len + 3) & ~3);
+    }
+    return -1;
 }
 
 int ep2p_np_punch(
     ep2p_np_client *cli,
     eaddr_t other_ip
 ){
-    ep2p_reconnect(cli, other_ip);
-    im_fd *rx_fd = cli->abs.dests[0].rx_fd;
-    im_fd *tx_fd = cli->abs.dests[0].tx_fd;
-
+    
     char *punch_msg = "PUNCH";
     char  buf[1024];
 
+    enet_fd other_fd; eaddr_netfd(other_ip, &other_fd);
+
     for (int i = 0; i < 10; i++){
-        printf("punch attempt %i\n", i);
-        mfd_write(tx_fd, punch_msg, strlen(punch_msg));
+        ssize_t w = sendto(cli->fd.rfd, punch_msg, strlen(punch_msg), 0, (struct sockaddr*)&other_fd.addr, other_fd.addr_len);
 
-        if (wait_imfd(*rx_fd, POLLIN, 500) > 0){
-            ssize_t n = mfd_read(rx_fd, buf, sizeof(buf) - 1);
+        if (wait_nfd(cli->fd, 500) > 0){
+            struct sockaddr_storage remote_addr;
+            socklen_t addr_len = sizeof(remote_addr);
+            ssize_t r = recvfrom(cli->fd.rfd, buf, sizeof(buf) - 1, 0, (struct sockaddr*)&remote_addr, &addr_len);
 
-            if (n > 0){
-                buf[n] = '\0';
-                printf("SUCCESS! Got response, message: %s\n", buf);
-                mfd_write(tx_fd, "ACK", 3);
+            if (r > 0){
+                buf[r] = '\0';
+                sendto(cli->fd.rfd, "ACK", 3, 0, (struct sockaddr*)&other_fd.addr, other_fd.addr_len);
                 return 0;
             }
         }
+        usleep(100000);
     }
-    printf("punch failed\n");
     return -1;
+}
+
+int ep2p_np_keepalive_pack(
+    ep2p_np_client *cli
+){
+    ;
 }
 
 #endif

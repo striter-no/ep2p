@@ -57,11 +57,12 @@ void ep2p_stun_run(
                 case EV_CONNECT:{
                     if (addr.t != EADDR_IPV4) continue;
 
-                    char out[INET_ADDRSTRLEN] = {0};
-                    snprintf(out, INET_ADDRSTRLEN, "%s:%u", addr.ip.v4.ip, addr.ip.v4.port);
+                    char out[INET_ADDRSTRLEN + 7] = {0};
+                    snprintf(out, INET_ADDRSTRLEN + 7, "%s:%u", addr.ip.v4.ip, addr.ip.v4.port);
 
-                    mfd_write(dest->tx_fd, out, INET_ADDRSTRLEN);
+                    mfd_write(dest->tx_fd, out, INET_ADDRSTRLEN + 7);
                     conn_callback(addr);
+                    esock_abs_reqdisconn(&stun->abs, dest->nfd.rfd);
                 } break;
                 default: break;
             }
