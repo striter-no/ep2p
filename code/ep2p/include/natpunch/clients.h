@@ -132,9 +132,14 @@ int ep2p_np_stunpub(ep2p_np_client *cli, eaddr_t stun_addr) {
     return -1;
 }
 
+
+// * if my_state will be 0, than firstly you need to read() ACK
+// * otherwise you can write to socket
 int ep2p_np_punch(
     ep2p_np_client *cli,
-    eaddr_t other_ip
+    eaddr_t other_ip,
+    enet_fd *remote_fd,
+    int *my_state
 ){
     
     char *punch_msg = "PUNCH";
@@ -143,16 +148,22 @@ int ep2p_np_punch(
     enet_fd other_fd; eaddr_netfd(other_ip, &other_fd);
 
     for (int i = 0; i < 10; i++){
-        ssize_t w = sendto(cli->fd.rfd, punch_msg, strlen(punch_msg), 0, (struct sockaddr*)&other_fd.addr, other_fd.addr_len);
+        sendto(cli->fd.rfd, punch_msg, strlen(punch_msg), 0, (struct sockaddr*)&other_fd.addr, other_fd.addr_len);
 
         if (wait_nfd(cli->fd, 500) > 0){
             struct sockaddr_storage remote_addr;
             socklen_t addr_len = sizeof(remote_addr);
             ssize_t r = recvfrom(cli->fd.rfd, buf, sizeof(buf) - 1, 0, (struct sockaddr*)&remote_addr, &addr_len);
 
+            remote_fd->addr = remote_addr;
+            remote_fd->addr_len = addr_len;
             if (r > 0){
                 buf[r] = '\0';
                 sendto(cli->fd.rfd, "ACK", 3, 0, (struct sockaddr*)&other_fd.addr, other_fd.addr_len);
+                if (strcmp("PUNCH", buf) == 0) *my_state = 0;
+                else *my_state = 1;
+
+                printf("got from remote: %s\n", buf);
                 return 0;
             }
         }
@@ -161,11 +172,6 @@ int ep2p_np_punch(
     return -1;
 }
 
-int ep2p_np_keepalive_pack(
-    ep2p_np_client *cli
-){
-    ;
-}
 
 #endif
 #define EP2P_NAT_PUNCH
